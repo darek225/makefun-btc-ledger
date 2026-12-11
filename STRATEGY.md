@@ -1,71 +1,86 @@
-# BTC Ledger bot: strategy
+# Patient Ledger
 
-The bot trades ETH, SOL and RAY against BTC on 15-minute candles under the
-btc-ledger/v1 harness. It is a conservative trend follower: it only risks a
-small, fixed slice of the portfolio when an asset's trend turns up, exits the
-moment the trend turns down, and has a hard portfolio-level drawdown guard.
-All accounting is exact integer pBTC mirroring the engine; the only floating
-point in the program is the EMA signal math. It is fully deterministic: no
-randomness, no clock, no network, standard library only.
+Entry for [BTC Ledger: Trade 3 Assets, Keep the Most BTC](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
+(make.fun, harness `btc-ledger/v1`). The bot is `main.py`, one file, Python 3.13
+standard library only, fully deterministic.
 
-## Signal
+## The game, as the rules set it
 
-Per asset, two exponential moving averages of the closes: fast EMA(8) and
-slow EMA(32). The trend is read from the spread of fast over slow:
+- Start with 1 BTC of paper money. Trade ETH, SOL and RAY, each quoted in BTC,
+  on 15-minute candles. (The brief says 14 assets; the harness records only
+  these three plus BTC itself, so these three are the tradeable universe.)
+- Every trade costs 0.3%, fills at the next candle's open, and must be at least
+  20% of total holdings. An order decided on the last step never fills.
+- Score = final BTC x (1 - worst drawdown), computed from exact integers.
+  The drawdown term matters as much as the final balance: a bot that finishes
+  at 1.05 BTC after a 10% drawdown scores 0.945, worse than a bot that simply
+  held 1 BTC. Capital preservation is the strategy, not a constraint on it.
+- An entry needs at least one filled trade or it ranks below every entry that
+  traded and takes no prize.
 
-- spread > +0.3% of the slow EMA: trend up
-- spread < -0.3% of the slow EMA: trend down
-- in between: no trend
+## How the bot decides
 
-No decision is taken on an asset until more than 32 of its closes have been
-seen, so both averages are warm before anything trades.
+The bot never sees its balance, its fills or its equity — the harness sends
+only candle lines. So it **mirrors the replay's ledger itself**, in exact
+integer arithmetic, from the published rules: BTC balance, quantities, pending
+orders, latest closes, total holdings. Every decision is therefore made knowing
+exactly what the bot holds and what a trade would cost.
 
-## Entries
+Per asset (ETH, SOL, RAY independently), on each 15-minute candle close:
 
-- On a *fresh* trend-up (the trend was not up on the asset's previous candle)
-  with no position in that asset, buy 20% of total holdings.
-- One entry per trend episode: the bot never pyramids, and it cannot re-enter
-  an asset until its trend has left "up" and turned up again.
-- Caps checked before every buy: after the buy the asset would be at most 45%
-  of total holdings, and all positions together at most 85%.
-- A buy is only sent when its spend fits the cash balance minus the spends of
-  other buys still waiting to fill, so two buys decided in the same step can
-  never overcommit the cash.
+1. **Settle.** A pending order for this asset fills at this candle's open if
+   this is the very next step; otherwise it was rejected (no candle) and is
+   dropped.
+2. **Trend.** Two EMAs on BTC-quoted closes: fast 8 candles (2 hours), slow
+   48 candles (12 hours). A trend is up only when the fast EMA is above the
+   slow one *and* the asset rose at least 1% over the last 8 candles. That
+   second condition is the whole filter: it is what keeps the bot out of chop.
+3. **Enter.** If flat, not halted, cooled down and the trend is confirmed, buy
+   30% of total holdings. One position per asset, never more than three
+   positions, and no new entries in the final 8 steps.
+4. **Exit.** Every exit sells 100% of the position. A position exits when any
+   of these fires: it falls 2% under its fill value (hard stop), it falls 5%
+   under its own peak value (trailing stop), or the global guard trips.
+5. **Guard.** The bot tracks its equity peak. If equity falls 2.5% under its
+   peak, it liquidates every position and stops trading for the rest of the
+   window. This caps the worst drawdown near 2.5% even if a trend reverses
+   hard after entry.
 
-## Exits
+There is no exit on a mere EMA cross back down: exiting on the cross sells
+winners into normal pullbacks. The trailing stop does that job with a
+price-based trigger instead. After an exit, a 4-step cooldown blocks re-entry.
 
-- Trend-down while holding the asset: sell 100% of the position.
-- Positions otherwise ride the trend; there is no profit target and no
-  stop-loss per position. The exit is the trend itself.
+## Practice-window result
 
-## Drawdown guard
+On the kit's frozen practice window (Dec 1 00:15Z – Dec 4 00:00Z, 288 steps,
+864 lines), scored by my own engine replica (`backtest.py` in the build
+directory, a Python port of the harness ledger built from the published rules):
 
-Equity (cash plus every position at its latest close) and its running peak
-are tracked on every candle line. If equity falls to 6% or more below the
-peak, the guard fires: every open position is sold in full (each on its own
-asset's next line), the peak is reset to the current equity, and new entries
-are blocked for a 24-step cooldown. The guard exists because the score is
-final BTC multiplied by one minus the worst drawdown: a deep drawdown costs
-more than the trades that cause it can earn back.
+- **Score 1.0536 BTC**, final 1.0727 BTC, worst drawdown 1.79%, 3 trades,
+  0.0056 BTC in fees.
+- The house momentum baseline on the same window: score 0.621 BTC, final
+  0.788, 21.2% drawdown, 440 trades. Single-candle momentum whipsaws to
+  death at 0.3% a trade.
+- Determinism verified: two full runs over all 864 feed lines produced
+  byte-identical decision streams.
 
-## Sizing and settlement, exactly as the engine does
+## Honest limits
 
-- Total holdings E is the BTC balance plus every position valued at its
-  latest close, as of the line being answered.
-- A buy of N% spends floor(E * N / 100). It fills at the open of the asset's
-  next candle; the quantity is floor(floor(spend * 9970 / 10000) * 10^12 /
-  open), the 0.3% fee taken inside the quantity, and the cash leaves the
-  balance only at the fill.
-- A sell of N% sells floor(floor(E * N / 100) * 10^12 / latest close),
-  capped at the whole position, fills at the next candle's open, and the
-  proceeds are floor(value * 9970 / 10000).
-- An order whose asset has no candle at the next step never fills; the bot
-  tracks that per asset and treats the position as unchanged.
+- The practice window is one 3-day sample. Days 1–2 were flat chop; day 3 was
+  a broad +9–12% rally in all three assets that the bot rode. If the final
+  window has no such rally, the bot likely finishes near 1.00 with a shallow
+  drawdown — which still beats most of the field, since the baseline and the
+  naive entries lose money to fees and drawdown.
+- The bot makes very few trades (3 on the practice window). That is deliberate:
+  each trade is a 0.3% fee plus a fill a step late, so a trade has to earn its
+  keep. The cost is missing fast moves that never confirm.
+- The mirror assumes the replay's rules as published. If an asset's candle is
+  missing at a step, a pending order is rejected and the mirror learns this
+  only when that asset's next line arrives; at most one entry opportunity is
+  lost per gap. The practice window has no gaps.
 
-## Practice window behaviour
+## Run it
 
-On the kit's practice window (288 steps, 2026-12-01 to 2026-12-04) the bot
-makes 11 filled trades, finishes at about 1.0255 BTC, and its worst drawdown
-is about 1.9%, for a score of about 1.0059. Most of the window it sits in
-cash; that is deliberate. The score punishes drawdown directly, so capital
-preservation with small, trend-confirmed entries beats frequent trading.
+```sh
+python3 main.py < candles.ndjson   # one JSON candle line in, one decision out
+```
